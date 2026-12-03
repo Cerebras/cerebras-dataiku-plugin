@@ -50,6 +50,16 @@ _BASE64_SIGNATURES = (
 
 _DATA_URI_SCHEME = "data:"
 
+# Prompt parts that carry an image. IMAGE_URL is the older DSS spelling of
+# IMAGE_URI; both are handled because a plugin outlives the DSS version it was
+# written against.
+_IMAGE_PART_TYPES = ("IMAGE_INLINE", "IMAGE_URL", "IMAGE_URI")
+
+# An unrecognised part is skipped, which is right for a part that does not change
+# the answer and wrong for one that does. DSS has renamed image parts before, so
+# anything announcing itself as an image is rejected loudly instead.
+_IMAGE_PART_MARKER = "IMAGE"
+
 STREAM_DONE_SENTINEL = "[DONE]"
 
 # How much of the model's reasoning a connection hands back to its callers.
@@ -148,7 +158,15 @@ def _build_content_parts(parts, role, supports_images):
             content_parts.append({"type": "text", "text": part.get("text", "")})
             continue
 
-        if part_type not in ("IMAGE_INLINE", "IMAGE_URI"):
+        if part_type not in _IMAGE_PART_TYPES:
+            if part_type and _IMAGE_PART_MARKER in part_type.upper():
+                # Dropping this would send the request anyway and let the model
+                # answer about an image it never received.
+                raise UnsupportedPromptError(
+                    "This prompt carries an image part of type '{}', which this plugin does "
+                    "not know how to read. Supply the image as an inline base64 PNG or JPEG "
+                    "instead. See {}".format(part_type, IMAGE_INPUTS_DOC_URL)
+                )
             logger.warning("Ignoring unsupported prompt part of type %s", part_type)
             continue
 
@@ -176,7 +194,10 @@ def _build_content_parts(parts, role, supports_images):
                 raise _unsupported_format_error(mime_type)
             url = "data:{};base64,{}".format(mime_type, inline_image)
         else:
-            source_url = part.get("imageUrl") or ""
+            # `imageUrl` is what DSS serializes; `url` and `uri` are older
+            # spellings. Reading all three means a DSS version this plugin was
+            # not built against loses an error message, not the image.
+            source_url = part.get("imageUrl") or part.get("url") or part.get("uri") or ""
             if not source_url.startswith(_DATA_URI_SCHEME):
                 # The API does not fetch remote images, and neither does this plugin:
                 # downloading a URL chosen by whoever wrote the prompt would make the

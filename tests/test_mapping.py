@@ -656,3 +656,64 @@ class TestLogProbsAreBestEffort:
         assert chunks == [{"text": "hi"},
                           {"footer": {"promptTokens": 0, "completionTokens": 0,
                                       "finishReason": "stop"}}]
+
+
+class TestImagePartsAreNeverSilentlyDropped:
+    """A dropped image does not fail -- it answers, about something it never saw.
+
+    That is the worst available outcome, so every image-shaped part either goes
+    out or raises.
+    """
+
+    PNG = "data:image/png;base64,iVBORw0KGgoX"
+
+    @pytest.mark.parametrize("part_type", ["IMAGE_URI", "IMAGE_URL"])
+    @pytest.mark.parametrize("key", ["imageUrl", "url", "uri"])
+    def test_every_spelling_of_a_data_uri_part_is_read(self, part_type, key):
+        """DSS serializes `imageUrl`; older versions used `url` or `uri`."""
+        messages = build_messages(
+            [{"role": "user", "parts": [{"type": part_type, key: self.PNG}]}],
+            supports_images=True,
+        )
+        assert messages[0]["content"] == [
+            {"type": "image_url", "image_url": {"url": self.PNG}},
+        ]
+
+    def test_an_unrecognised_image_part_raises_rather_than_vanishing(self):
+        with pytest.raises(UnsupportedPromptError, match="IMAGE_BLOB"):
+            build_messages(
+                [{"role": "user", "parts": [
+                    {"type": "TEXT", "text": "What is this?"},
+                    {"type": "IMAGE_BLOB", "blob": "..."},
+                ]}],
+                supports_images=True,
+            )
+
+    def test_an_unrecognised_image_part_raises_even_without_vision(self):
+        """The part is unreadable whatever the model can do; say that, not the other thing."""
+        with pytest.raises(UnsupportedPromptError, match="IMAGE_BLOB"):
+            build_messages([{"role": "user", "parts": [{"type": "IMAGE_BLOB"}]}])
+
+    def test_a_non_image_part_is_still_skipped(self):
+        """Only image parts are load-bearing enough to fail on."""
+        messages = build_messages([{"role": "user", "parts": [
+            {"type": "TEXT", "text": "hi"},
+            {"type": "AUDIO_INLINE", "inlineAudio": "..."},
+            {"type": None},
+        ]}])
+        assert messages[0]["content"] == [{"type": "text", "text": "hi"}]
+
+    @pytest.mark.parametrize("part_type", ["IMAGE_URI", "IMAGE_URL"])
+    def test_the_remote_url_refusal_covers_every_spelling(self, part_type):
+        with pytest.raises(UnsupportedPromptError, match="does not accept remote image URLs"):
+            build_messages(
+                [{"role": "user", "parts": [
+                    {"type": part_type, "url": "https://x.example/y.png"},
+                ]}],
+                supports_images=True,
+            )
+
+    def test_an_image_part_with_no_url_at_all_is_refused(self):
+        with pytest.raises(UnsupportedPromptError, match="does not accept remote image URLs"):
+            build_messages([{"role": "user", "parts": [{"type": "IMAGE_URI"}]}],
+                           supports_images=True)
