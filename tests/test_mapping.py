@@ -14,6 +14,9 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python-lib"))
 
 from dku_cerebras.mapping import (  # noqa: E402
+    ARTIFACT,
+    ARTIFACT_AND_TEXT,
+    TRACE_ONLY,
     UnsupportedPromptError,
     build_messages,
     build_payload,
@@ -23,6 +26,7 @@ from dku_cerebras.mapping import (  # noqa: E402
     normalize_tool_calls,
     parse_completion,
     parse_stream_line,
+    reasoning_visibility_from_config,
     stream_to_dataiku_chunks,
 )
 
@@ -370,9 +374,29 @@ class TestParseCompletion:
     def test_reasoning_can_be_prefixed_to_the_text(self):
         result = parse_completion(
             {"choices": [{"message": {"content": "42", "reasoning": "thinking hard"}}]},
-            include_reasoning_in_text=True,
+            reasoning_visibility=ARTIFACT_AND_TEXT,
         )
         assert result["text"] == "<thinking>\nthinking hard\n</thinking>\n\n42"
+
+    @pytest.mark.parametrize("visibility", [TRACE_ONLY, ARTIFACT, ARTIFACT_AND_TEXT])
+    def test_reasoning_always_reaches_the_trace(self, visibility):
+        """`_reasoning` feeds the trace, which every visibility keeps."""
+        response = {"choices": [{"message": {"content": "42", "reasoning": "thinking hard"}}]}
+        result = parse_completion(response, reasoning_visibility=visibility)
+        assert result["_reasoning"] == "thinking hard"
+
+    def test_trace_only_returns_no_artifact_to_the_caller(self):
+        response = {"id": "c1", "choices": [{"message": {"content": "42",
+                                                         "reasoning": "thinking hard"}}]}
+        result = parse_completion(response, reasoning_visibility=TRACE_ONLY)
+        assert "artifacts" not in result
+        assert result["text"] == "42"
+
+    def test_the_default_withholds_reasoning_from_the_caller(self):
+        """An unset visibility must never widen what a caller receives."""
+        response = {"id": "c1", "choices": [{"message": {"content": "42",
+                                                         "reasoning": "secret"}}]}
+        assert "artifacts" not in parse_completion(response)
 
     def test_empty_response_does_not_crash(self):
         result = parse_completion({})
@@ -437,7 +461,7 @@ class TestStreaming:
             "data: [DONE]",
         ]
         text = "".join(c["text"] for c in stream_to_dataiku_chunks(
-            lines, include_reasoning_in_text=True) if "text" in c)
+            lines, reasoning_visibility=ARTIFACT_AND_TEXT) if "text" in c)
         assert text == "<thinking>\nstep 1\n</thinking>\n\nanswer"
 
     def test_reasoning_deltas_share_an_artifact_id_when_the_stream_omits_it(self):
@@ -447,7 +471,7 @@ class TestStreaming:
             _sse({"choices": [{"delta": {"content": "answer"}}]}),
             "data: [DONE]",
         ]
-        chunks = list(stream_to_dataiku_chunks(lines))
+        chunks = list(stream_to_dataiku_chunks(lines, reasoning_visibility=ARTIFACT))
         first, second = [c["artifacts"][0] for c in chunks if "artifacts" in c]
         assert first["id"] and second["id"] == first["id"]
         assert "".join(c["text"] for c in chunks if "text" in c) == "answer"
@@ -493,3 +517,40 @@ class TestHelpers:
         calls = normalize_tool_calls([{"function": {"name": "f"}}])
         assert calls[0]["id"] == "call_0"
         assert calls[0]["function"]["arguments"] == "{}"
+
+
+class TestReasoningVisibility:
+    """The connection setting that decides whether reasoning leaves the backend."""
+
+    def test_an_unset_connection_withholds_reasoning(self):
+        assert reasoning_visibility_from_config({}) == TRACE_ONLY
+
+    @pytest.mark.parametrize("raw, expected", [
+        ("ARTIFACT", ARTIFACT),
+        ("artifact", ARTIFACT),
+        ("  Artifact_And_Text  ", ARTIFACT_AND_TEXT),
+        ("TRACE_ONLY", TRACE_ONLY),
+    ])
+    def test_the_setting_is_read_case_insensitively(self, raw, expected):
+        assert reasoning_visibility_from_config({"reasoning_visibility": raw}) == expected
+
+    def test_an_unrecognised_value_falls_back_to_withholding(self):
+        """Unlike a bad credential mode, this cannot raise -- but it must fail safe."""
+        assert reasoning_visibility_from_config({"reasoning_visibility": "EVERYWHERE"}) \
+            == TRACE_ONLY
+
+    def test_a_non_string_value_falls_back_to_withholding(self):
+        assert reasoning_visibility_from_config({"reasoning_visibility": True}) == TRACE_ONLY
+
+    def test_a_connection_predating_the_setting_keeps_its_old_behaviour(self):
+        """Upgrading must not start returning reasoning the admin never asked for."""
+        assert reasoning_visibility_from_config({"include_reasoning_in_text": False}) == TRACE_ONLY
+
+    def test_the_legacy_boolean_is_honoured_when_it_was_on(self):
+        assert reasoning_visibility_from_config(
+            {"include_reasoning_in_text": True}) == ARTIFACT_AND_TEXT
+
+    def test_an_explicit_setting_wins_over_the_legacy_boolean(self):
+        assert reasoning_visibility_from_config({
+            "reasoning_visibility": TRACE_ONLY, "include_reasoning_in_text": True,
+        }) == TRACE_ONLY

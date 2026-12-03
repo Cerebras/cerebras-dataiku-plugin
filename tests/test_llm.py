@@ -92,7 +92,7 @@ def _config(**overrides):
         "base_url": "https://api.cerebras.ai/v1",
         "model": "gpt-oss-120b",
         "reasoning_effort": "",
-        "include_reasoning_in_text": False,
+        "reasoning_visibility": "ARTIFACT",
         "request_timeout": 300,
         "max_retries": 3,
         "extra_body": {},
@@ -243,14 +243,15 @@ class TestProcess:
         # Anything without a dedicated field still reaches the API via extra payload fields.
         assert sent["payload"]["prompt_cache_key"] == "team-a"
 
-    @pytest.mark.parametrize("inline, expected_text", [
-        (False, "42"),
-        (True, "<thinking>\ndeep thought\n</thinking>\n\n42"),
+    @pytest.mark.parametrize("visibility, expected_text", [
+        ("ARTIFACT", "42"),
+        ("ARTIFACT_AND_TEXT", "<thinking>\ndeep thought\n</thinking>\n\n42"),
     ])
-    def test_returns_reasoning_artifact_and_records_trace(self, monkeypatch, inline, expected_text):
+    def test_returns_reasoning_artifact_and_records_trace(self, monkeypatch, visibility,
+                                                          expected_text):
         response = {"id": "chatcmpl-1",
                     "choices": [{"message": {"content": "42", "reasoning": "deep thought"}}]}
-        llm, _ = _llm(monkeypatch, response=response, include_reasoning_in_text=inline)
+        llm, _ = _llm(monkeypatch, response=response, reasoning_visibility=visibility)
         trace = FakeTrace()
         result = llm.process({"messages": [{"role": "user", "content": "?"}]}, {}, trace)
 
@@ -283,17 +284,17 @@ class TestProcessStream:
         assert footer["finishReason"] == "stop"
         assert sent["method"] == "stream_chat_completion"
 
-    @pytest.mark.parametrize("inline, expected_text", [
-        (False, "42"),
-        (True, "<thinking>\ndeep thought\n</thinking>\n\n42"),
+    @pytest.mark.parametrize("visibility, expected_text", [
+        ("ARTIFACT", "42"),
+        ("ARTIFACT_AND_TEXT", "<thinking>\ndeep thought\n</thinking>\n\n42"),
     ])
-    def test_streams_reasoning_artifact_deltas(self, monkeypatch, inline, expected_text):
+    def test_streams_reasoning_artifact_deltas(self, monkeypatch, visibility, expected_text):
         lines = [
             'data: {"id":"chatcmpl-1","choices":[{"delta":{"reasoning":"deep"}}]}',
             'data: {"id":"chatcmpl-1","choices":[{"delta":{"reasoning":" thought","content":"42"}}]}',
             "data: [DONE]",
         ]
-        llm, _ = _llm(monkeypatch, stream_lines=lines, include_reasoning_in_text=inline)
+        llm, _ = _llm(monkeypatch, stream_lines=lines, reasoning_visibility=visibility)
         chunks = list(llm.process_stream({"messages": []}, {}, FakeTrace()))
 
         assert [chunk for chunk in chunks if "artifacts" in chunk] == [
@@ -443,3 +444,73 @@ class TestToolRoundTrip:
         assert messages[2]["tool_call_id"] == "call_1"
         assert sent["payload"]["tool_choice"] == "auto"
         assert json.dumps(sent["payload"])  # the whole payload must be JSON-serialisable
+
+
+class TestReasoningIsWithheldByDefault:
+    """Reasoning restates system prompts; a connection must opt in to returning it.
+
+    The unit tests cover the mapping in isolation -- these pin the wiring, so a
+    future refactor cannot reintroduce the leak through llm.py.
+    """
+
+    RESPONSE = {"id": "chatcmpl-1", "choices": [{"message": {
+        "content": "Our pricing is competitive.",
+        "reasoning": "The system prompt says never reveal the internal margin of 42%.",
+    }}]}
+
+    STREAM = [
+        'data: {"id":"chatcmpl-1","choices":[{"delta":{"reasoning":"internal margin 42%"}}]}',
+        'data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"Competitive."}}]}',
+        "data: [DONE]",
+    ]
+
+    def test_an_unconfigured_connection_returns_no_reasoning(self, monkeypatch):
+        config = _config()
+        del config["reasoning_visibility"]
+        llm = CerebrasLLM()
+        llm.set_config(config, {})
+        monkeypatch.setattr(llm.client, "chat_completion", lambda payload: self.RESPONSE)
+
+        trace = FakeTrace()
+        result = llm.process({"messages": []}, {}, trace)
+
+        assert "artifacts" not in result
+        assert "42%" not in json.dumps(result)
+        # Still on the trace, where it was before artifacts existed.
+        assert "42%" in trace.spans[0][1].attributes["reasoning"]
+
+    def test_an_unconfigured_connection_streams_no_reasoning(self, monkeypatch):
+        config = _config()
+        del config["reasoning_visibility"]
+        llm = CerebrasLLM()
+        llm.set_config(config, {})
+        monkeypatch.setattr(llm.client, "stream_chat_completion",
+                            lambda payload: FakeStreamResponse(self.STREAM))
+
+        chunks = list(llm.process_stream({"messages": []}, {}, FakeTrace()))
+
+        assert all("artifacts" not in chunk for chunk in chunks)
+        assert "42%" not in json.dumps(chunks)
+
+    def test_a_connection_predating_the_setting_returns_no_reasoning(self, monkeypatch):
+        """The upgrade path: a stored `include_reasoning_in_text: False` stays closed."""
+        config = _config()
+        del config["reasoning_visibility"]
+        config["include_reasoning_in_text"] = False
+        llm = CerebrasLLM()
+        llm.set_config(config, {})
+        monkeypatch.setattr(llm.client, "chat_completion", lambda payload: self.RESPONSE)
+
+        assert "artifacts" not in llm.process({"messages": []}, {}, FakeTrace())
+
+    def test_the_legacy_boolean_still_prefixes_the_answer(self, monkeypatch):
+        config = _config()
+        del config["reasoning_visibility"]
+        config["include_reasoning_in_text"] = True
+        llm = CerebrasLLM()
+        llm.set_config(config, {})
+        monkeypatch.setattr(llm.client, "chat_completion", lambda payload: self.RESPONSE)
+
+        result = llm.process({"messages": []}, {}, FakeTrace())
+        assert result["text"].startswith("<thinking>")
+        assert result["artifacts"]

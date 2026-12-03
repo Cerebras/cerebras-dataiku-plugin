@@ -14,7 +14,7 @@ no code changes to your existing projects.
 | **Streaming** | Token-by-token responses in Prompt Studios and Answers |
 | **Tool calling** | Multi-turn tool use, including parallel tool calls, in both streaming and non-streaming modes |
 | **Structured outputs** | JSON object and JSON schema response formats |
-| **Reasoning** | Configurable reasoning effort, with model reasoning returned as a separate `REASONING` artifact |
+| **Reasoning** | Configurable reasoning effort, with reasoning returned as a separate `REASONING` artifact when the connection opts in |
 | **Vision** | Inline PNG and JPEG prompts on vision-capable models |
 | **Usage reporting** | Prompt and completion token counts surfaced to the LLM Mesh |
 | **Credentials** | One admin-managed key for everyone, or an individual key per user |
@@ -89,7 +89,7 @@ API key — one per model, or per team.
 | **Force image input support** | Off | Enables image prompts for a vision-capable model the plugin does not recognize yet. Well-known vision models are detected automatically. Does not relax the PNG/JPEG or inline-only rules |
 | **Enable images in tool results for custom endpoint IDs** | Off | Enable for a Dedicated endpoint with an organization-specific model ID that accepts images in tool messages. The plugin recognizes the documented Gemma and Kimi tool-image model IDs automatically |
 | **Reasoning effort** | Model default | `none`, `low`, `medium` or `high`. Controls how much the model reasons before answering, on models that support it |
-| **Include reasoning in the answer** | Off | When enabled, also prefixes the answer text with the model's reasoning inside `<thinking>` tags |
+| **Reasoning visibility** | Trace only | Whether reasoning is returned to callers. See [Reasoning visibility](#reasoning-visibility) |
 | **Request timeout (s)** | 300 | Maximum time for a single request |
 | **Max retries** | 3 | Automatic retries for rate limits and transient errors, using exponential backoff |
 | **Extra payload fields** | — | Additional Cerebras API parameters to send with every request, such as `prompt_cache_key` or `parallel_tool_calls` |
@@ -135,6 +135,28 @@ curl https://api.cerebras.ai/v1/models \
 
 To serve several models at once, create one connection per model. Dataiku presents each as a
 separate LLM, so users can pick between them in Prompt Studios and recipes.
+
+### Reasoning visibility
+
+A reasoning model's trace is not a shorter version of its answer. It routinely
+restates the system prompt, quotes retrieved documents verbatim, and works through
+intermediate conclusions the final answer deliberately leaves out. Treat it as
+privileged, and decide per connection who may see it.
+
+| Setting | What callers receive | Where reasoning goes |
+| --- | --- | --- |
+| **Trace only** (default) | Nothing | The Dataiku query trace, for blocking completions. Streaming has no trace hook for reasoning, so it is discarded |
+| **Artifact** | A `REASONING` artifact alongside the answer | The trace, and the response. Streaming sends each update as it arrives |
+| **Artifact and text** | The artifact, plus the reasoning prefixed to the answer in `<thinking>` tags | The trace, and the response |
+
+The default withholds reasoning, so a connection stays closed until an
+administrator opens it. Upgrading an existing connection does not change what its
+callers receive: one that had **Include reasoning in the answer** off stays on
+trace only, and one that had it on moves to **Artifact and text**.
+
+Before choosing **Artifact** or **Artifact and text**, check who can reach the
+connection. Anything in the reasoning becomes visible to every caller — in Prompt
+Studios, in Answers, and through `response.artifacts` in the Python API.
 
 ## Using the connection
 
@@ -187,9 +209,8 @@ A few details that are useful to know when designing prompts and pipelines:
   is reported as sent by the API in the final stream event.
 - **Rate limits and transient errors are retried automatically** with exponential backoff,
   honoring the `Retry-After` header. Tune this with **Max retries**.
-- When Cerebras returns **reasoning**, the plugin sends it to DSS as a separate
-  `REASONING` artifact. During streaming, the plugin forwards each reasoning update
-  as it arrives. Blocking completions also record the reasoning on the Dataiku query trace.
+- **Reasoning is withheld from callers unless you opt in.** See
+  [Reasoning visibility](#reasoning-visibility).
 
 ## Troubleshooting
 

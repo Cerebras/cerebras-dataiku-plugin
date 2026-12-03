@@ -14,7 +14,8 @@ from dataiku.llm.python import BaseLLM  # type: ignore[import-not-found]
 from dku_cerebras import DEFAULT_BASE_URL
 from dku_cerebras.client import CerebrasClient
 from dku_cerebras.credentials import api_key_from_config
-from dku_cerebras.mapping import build_payload, parse_completion, stream_to_dataiku_chunks
+from dku_cerebras.mapping import (build_payload, parse_completion,
+                                  reasoning_visibility_from_config, stream_to_dataiku_chunks)
 from dku_cerebras.models import VISION_MODELS
 
 logger = logging.getLogger(__name__)
@@ -42,7 +43,7 @@ class CerebrasLLM(BaseLLM):
         self.model = None
         self.supports_images = False
         self.reasoning_effort = None
-        self.include_reasoning_in_text = False
+        self.reasoning_visibility = None
         self.extra_body = {}
 
     def set_config(self, config, plugin_config):
@@ -68,7 +69,8 @@ class CerebrasLLM(BaseLLM):
         )
 
         self.reasoning_effort = self.config.get("reasoning_effort") or None
-        self.include_reasoning_in_text = bool(self.config.get("include_reasoning_in_text", False))
+        # Opt-in, and resolved once here like every other connection setting.
+        self.reasoning_visibility = reasoning_visibility_from_config(self.config)
         self.extra_body = self.config.get("extra_body") or {}
 
         self.client = CerebrasClient(
@@ -78,7 +80,10 @@ class CerebrasLLM(BaseLLM):
             max_retries=self.config.get("max_retries", 3),
         )
 
-        logger.info("Cerebras connection configured for model %s at %s", self.model, base_url)
+        logger.info(
+            "Cerebras connection configured for model %s at %s (reasoning visibility %s)",
+            self.model, base_url, self.reasoning_visibility,
+        )
 
     def _build_payload(self, query, settings):
         return build_payload(
@@ -104,7 +109,7 @@ class CerebrasLLM(BaseLLM):
             response_data = self.client.chat_completion(payload)
             result = parse_completion(
                 response_data,
-                include_reasoning_in_text=self.include_reasoning_in_text,
+                reasoning_visibility=self.reasoning_visibility,
             )
 
             # `_reasoning` is not part of the DSS response contract: surface it on the
@@ -137,7 +142,7 @@ class CerebrasLLM(BaseLLM):
                 footer = None
                 for chunk in stream_to_dataiku_chunks(
                     response.iter_lines(),
-                    include_reasoning_in_text=self.include_reasoning_in_text,
+                    reasoning_visibility=self.reasoning_visibility,
                 ):
                     if "footer" in chunk:
                         _set_trace_attributes(span, chunk["footer"])

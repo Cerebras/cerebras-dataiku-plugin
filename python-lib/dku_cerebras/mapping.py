@@ -52,6 +52,18 @@ _DATA_URI_SCHEME = "data:"
 
 STREAM_DONE_SENTINEL = "[DONE]"
 
+# How much of the model's reasoning a connection hands back to its callers.
+# Reasoning routinely restates the system prompt and quotes retrieved documents
+# verbatim, so it is withheld unless an administrator asks for it -- see
+# reasoning_visibility_from_config().
+TRACE_ONLY = "TRACE_ONLY"
+ARTIFACT = "ARTIFACT"
+ARTIFACT_AND_TEXT = "ARTIFACT_AND_TEXT"
+
+REASONING_VISIBILITIES = frozenset([TRACE_ONLY, ARTIFACT, ARTIFACT_AND_TEXT])
+
+DEFAULT_REASONING_VISIBILITY = TRACE_ONLY
+
 
 class UnsupportedPromptError(ValueError):
     """Raised when a prompt asks for something this model cannot do."""
@@ -431,6 +443,37 @@ def _log_probs_to_dataiku(logprobs):
     ]}
 
 
+def reasoning_visibility_from_config(config):
+    """How much reasoning this connection returns to its callers.
+
+    Returning reasoning is opt-in. A model's reasoning routinely restates the
+    system prompt and quotes retrieved documents, so a connection that has never
+    been told what to do with it must keep behaving as it did before artifacts
+    existed: on the trace, never in the response.
+
+    `include_reasoning_in_text` is the pre-artifact boolean this setting replaces.
+    Connections saved while it was the only control still carry it, so it is
+    honoured as the fallback -- an administrator who already chose to show
+    reasoning to callers keeps that, and everyone else keeps trace-only.
+    """
+    raw = config.get("reasoning_visibility")
+    name = raw.strip().upper() if isinstance(raw, str) else ""
+
+    if name in REASONING_VISIBILITIES:
+        return name
+    if name:
+        # Unlike an unrecognised credential mode, this cannot fail closed by
+        # raising: the safe state *is* the fallback, and refusing to answer over a
+        # cosmetic setting would be the worse outcome.
+        logger.warning(
+            "Unrecognised reasoning visibility '%s'; falling back to %s.",
+            raw, DEFAULT_REASONING_VISIBILITY,
+        )
+    if config.get("include_reasoning_in_text"):
+        return ARTIFACT_AND_TEXT
+    return DEFAULT_REASONING_VISIBILITY
+
+
 def _wrap_reasoning(reasoning):
     return "<thinking>\n{}\n</thinking>\n\n".format(reasoning.strip())
 
@@ -443,11 +486,13 @@ def _reasoning_artifact(artifact_id, text):
     }
 
 
-def parse_completion(response_data, include_reasoning_in_text=False):
+def parse_completion(response_data, reasoning_visibility=DEFAULT_REASONING_VISIBILITY):
     """Turn a Cerebras chat completion into a Dataiku CompletionResponse.
 
-    Returns text, token counts, tool calls, finish reason and any reasoning artifact.
-    The caller also uses the private `_reasoning` field to populate the trace.
+    Returns text, token counts, tool calls, finish reason and, when
+    `reasoning_visibility` allows it, a reasoning artifact. The private
+    `_reasoning` field is always populated: it is how the caller reaches the
+    trace, which is the one place reasoning goes under every visibility.
     """
     result = {
         "text": "",
@@ -464,9 +509,9 @@ def parse_completion(response_data, include_reasoning_in_text=False):
 
         reasoning = message.get("reasoning") or ""
         text = message.get("content") or ""
-        if reasoning:
+        if reasoning and reasoning_visibility != TRACE_ONLY:
             result["artifacts"] = [_reasoning_artifact(response_data.get("id"), reasoning)]
-            if include_reasoning_in_text:
+            if reasoning_visibility == ARTIFACT_AND_TEXT:
                 text = _wrap_reasoning(reasoning) + text
         result["text"] = text
         result["_reasoning"] = reasoning
@@ -518,12 +563,15 @@ def _merge_tool_call_deltas(accumulator, deltas):
             slot["function"]["arguments"] += function["arguments"]
 
 
-def stream_to_dataiku_chunks(lines, include_reasoning_in_text=False):
+def stream_to_dataiku_chunks(lines, reasoning_visibility=DEFAULT_REASONING_VISIBILITY):
     """Convert an SSE line iterator into the chunk dicts DSS expects.
 
-    Yields text and reasoning artifact deltas, then one `{"toolCalls": [...]}` once
-    every call is fully assembled, then a final `{"footer": {...}}` carrying the
-    token counts and finish reason.
+    Yields text and, when `reasoning_visibility` allows it, reasoning artifact
+    deltas, then one `{"toolCalls": [...]}` once every call is fully assembled,
+    then a final `{"footer": {...}}` carrying the token counts and finish reason.
+
+    Streaming has no trace hook for reasoning, so TRACE_ONLY discards it here
+    rather than recording it anywhere.
     """
     tool_calls = {}
     usage = None
@@ -553,11 +601,11 @@ def stream_to_dataiku_chunks(lines, include_reasoning_in_text=False):
             delta = choice.get("delta") or {}
 
             reasoning = delta.get("reasoning")
-            if reasoning:
+            if reasoning and reasoning_visibility != TRACE_ONLY:
                 artifact = _reasoning_artifact(reasoning_id, reasoning)
                 reasoning_id = artifact["id"]
                 yield {"type": "content", "artifacts": [artifact]}
-                if include_reasoning_in_text:
+                if reasoning_visibility == ARTIFACT_AND_TEXT:
                     if not reasoning_open:
                         yield {"text": "<thinking>\n"}
                         reasoning_open = True
