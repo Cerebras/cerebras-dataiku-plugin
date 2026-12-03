@@ -425,22 +425,58 @@ def _usage_to_dataiku(usage):
     return {"promptTokens": prompt_tokens, "completionTokens": completion_tokens}
 
 
+def _log_prob_entry(entry):
+    """One scored token as DSS wants it, or None when the entry is unusable.
+
+    A score with no token to attach it to, and a token with no score, each say
+    nothing. Defaulting the missing half would say something false -- a logProb
+    of 0.0 reads as "certain" -- so the entry is dropped instead.
+    """
+    if not isinstance(entry, dict):
+        return None
+    token = entry.get("token")
+    log_prob = entry.get("logprob")
+    if not isinstance(token, str) or not isinstance(log_prob, (int, float)):
+        return None
+    return {"token": token, "logProb": log_prob}
+
+
+def _log_prob_entries(entries):
+    """Map a list of scored tokens, dropping the ones that are unusable."""
+    if not isinstance(entries, list):
+        return []
+    mapped = (_log_prob_entry(entry) for entry in entries)
+    return [entry for entry in mapped if entry is not None]
+
+
 def _log_probs_to_dataiku(logprobs):
-    """Map the output token scores and alternatives on a Cerebras choice."""
-    tokens = (logprobs or {}).get("content")
-    if tokens is None:
+    """Map the output token scores and alternatives on a Cerebras choice.
+
+    Returns `{}` when there is nothing to report, so callers can merge the result
+    unconditionally and a chunk carrying no scores is not emitted at all.
+
+    Malformed entries are dropped rather than raised on. These are scores for an
+    answer the model has already produced -- and, when streaming, partly
+    delivered -- so losing them must not take the answer down with them.
+    """
+    tokens = logprobs.get("content") if isinstance(logprobs, dict) else None
+    if not isinstance(tokens, list):
         return {}
-    return {"logProbs": [
-        {
-            "token": token["token"],
-            "logProb": token["logprob"],
-            "topLogProbs": [
-                {"token": candidate["token"], "logProb": candidate["logprob"]}
-                for candidate in (token.get("top_logprobs") or [])
-            ],
-        }
-        for token in tokens
-    ]}
+
+    scored = []
+    for entry in tokens:
+        token = _log_prob_entry(entry)
+        if token is None:
+            continue
+        token["topLogProbs"] = _log_prob_entries(entry.get("top_logprobs"))
+        scored.append(token)
+
+    dropped = len(tokens) - len(scored)
+    if dropped:
+        logger.warning(
+            "Ignored %d Cerebras token log probabilities missing a token or a score.", dropped
+        )
+    return {"logProbs": scored} if scored else {}
 
 
 def reasoning_visibility_from_config(config):

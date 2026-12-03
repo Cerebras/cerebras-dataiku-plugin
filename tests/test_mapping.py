@@ -554,3 +554,105 @@ class TestReasoningVisibility:
         assert reasoning_visibility_from_config({
             "reasoning_visibility": TRACE_ONLY, "include_reasoning_in_text": True,
         }) == TRACE_ONLY
+
+
+class TestLogProbsAreBestEffort:
+    """Scores describe an answer the model already produced.
+
+    A provider that omits a field must cost the caller its scores, never its
+    answer -- in streaming, an answer already partly delivered.
+    """
+
+    def test_well_formed_scores_pass_through(self):
+        result = parse_completion({"choices": [{
+            "message": {"content": "Yes"},
+            "logprobs": {"content": [
+                {"token": "Yes", "logprob": -0.2,
+                 "top_logprobs": [{"token": "No", "logprob": -1.8}]},
+            ]},
+        }]})
+        assert result["logProbs"] == [
+            {"token": "Yes", "logProb": -0.2,
+             "topLogProbs": [{"token": "No", "logProb": -1.8}]},
+        ]
+
+    def test_a_zero_score_is_kept(self):
+        """0.0 is a real score -- certainty -- and must not be treated as absent."""
+        result = parse_completion({"choices": [{
+            "message": {"content": "!"},
+            "logprobs": {"content": [{"token": "!", "logprob": 0.0}]},
+        }]})
+        assert result["logProbs"] == [{"token": "!", "logProb": 0.0, "topLogProbs": []}]
+
+    @pytest.mark.parametrize("entry", [
+        {"token": "a"},                      # no score
+        {"logprob": -0.1},                   # no token
+        {"token": None, "logprob": -0.1},    # unusable token
+        {"token": "a", "logprob": "low"},    # unusable score
+        "not-a-dict",
+    ], ids=["no-score", "no-token", "null-token", "text-score", "not-a-dict"])
+    def test_an_unusable_entry_is_dropped_not_raised_on(self, entry):
+        result = parse_completion({"choices": [{
+            "message": {"content": "ab"},
+            "logprobs": {"content": [entry, {"token": "b", "logprob": -0.5}]},
+        }]})
+        assert result["text"] == "ab"
+        assert result["logProbs"] == [{"token": "b", "logProb": -0.5, "topLogProbs": []}]
+
+    def test_an_unusable_alternative_is_dropped_but_its_token_is_kept(self):
+        result = parse_completion({"choices": [{
+            "message": {"content": "a"},
+            "logprobs": {"content": [{"token": "a", "logprob": -0.1, "top_logprobs": [
+                {"token": "b"}, {"token": "c", "logprob": -2.0},
+            ]}]},
+        }]})
+        assert result["logProbs"] == [
+            {"token": "a", "logProb": -0.1, "topLogProbs": [{"token": "c", "logProb": -2.0}]},
+        ]
+
+    @pytest.mark.parametrize("logprobs", [
+        None, {}, {"content": None}, {"content": []}, {"content": "nonsense"},
+        "nonsense", [{"token": "a"}],
+    ], ids=["none", "empty", "null-content", "empty-content", "text-content",
+            "text-logprobs", "list-logprobs"])
+    def test_nothing_to_report_omits_the_key_entirely(self, logprobs):
+        result = parse_completion({"choices": [
+            {"message": {"content": "a"}, "logprobs": logprobs},
+        ]})
+        assert "logProbs" not in result
+
+    def test_every_entry_unusable_omits_the_key(self):
+        result = parse_completion({"choices": [{
+            "message": {"content": "a"},
+            "logprobs": {"content": [{"token": "a"}, {"logprob": -1.0}]},
+        }]})
+        assert "logProbs" not in result
+
+    def test_a_malformed_score_does_not_truncate_a_stream(self):
+        """The regression: this used to raise KeyError after text had gone out."""
+        lines = [
+            _sse({"choices": [{"delta": {"content": "The answer "}}]}),
+            _sse({"choices": [{"delta": {"content": "is 42"},
+                               "logprobs": {"content": [{"token": "42"}]}}]}),
+            _sse({"choices": [{"delta": {}, "finish_reason": "stop"}],
+                  "usage": {"prompt_tokens": 5, "total_tokens": 9}}),
+            "data: [DONE]",
+        ]
+        chunks = list(stream_to_dataiku_chunks(lines))
+        assert "".join(c["text"] for c in chunks if "text" in c) == "The answer is 42"
+        assert chunks[-1]["footer"] == {
+            "promptTokens": 5, "completionTokens": 4, "finishReason": "stop",
+        }
+
+    def test_a_chunk_carrying_no_usable_scores_is_not_emitted(self):
+        """An empty score list is not content; it must not become an empty chunk."""
+        lines = [
+            _sse({"choices": [{"delta": {}, "logprobs": {"content": []}}]}),
+            _sse({"choices": [{"delta": {}, "logprobs": {"content": [{"token": "a"}]}}]}),
+            _sse({"choices": [{"delta": {"content": "hi"}}]}),
+            "data: [DONE]",
+        ]
+        chunks = list(stream_to_dataiku_chunks(lines))
+        assert chunks == [{"text": "hi"},
+                          {"footer": {"promptTokens": 0, "completionTokens": 0,
+                                      "finishReason": "stop"}}]
