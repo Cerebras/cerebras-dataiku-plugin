@@ -12,8 +12,6 @@ import logging
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .models import TOOL_IMAGE_MODELS
-
 logger = logging.getLogger(__name__)
 
 # Dataiku CompletionSettings key -> Cerebras payload key, for settings that map 1:1.
@@ -393,17 +391,16 @@ def build_payload(model, query, settings, supports_images=False, reasoning_effor
 
     The `stream` field is deliberately absent: CerebrasClient sets it, so it cannot
     disagree with the HTTP read mode.
+
+    Capabilities arrive decided. Which model actually serves the request is a
+    connection-level question -- extra payload fields can redirect it -- and is
+    settled in set_config(), so nothing here has to know the catalog.
     """
     settings = settings or {}
-    extra_fields = coerce_extra_body(extra_body)
-    endpoint_model = extra_fields.get("model", model)
-    tool_images = endpoint_model in TOOL_IMAGE_MODELS or (
-        supports_tool_images and endpoint_model != "qwen-3.8-27b"
-    )
 
     payload = {
         "model": model,
-        "messages": build_messages(query.get("messages"), supports_images, tool_images),
+        "messages": build_messages(query.get("messages"), supports_images, supports_tool_images),
     }
 
     for dss_key, cerebras_key in SIMPLE_SETTINGS.items():
@@ -431,7 +428,7 @@ def build_payload(model, query, settings, supports_images=False, reasoning_effor
     if reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
 
-    payload.update(extra_fields)
+    payload.update(coerce_extra_body(extra_body))
     return payload
 
 

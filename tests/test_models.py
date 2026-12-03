@@ -14,7 +14,12 @@ HERE = os.path.dirname(__file__)
 sys.path.insert(0, os.path.join(HERE, "..", "python-lib"))
 
 from dku_cerebras.client import CerebrasAPIError, CerebrasClient  # noqa: E402
-from dku_cerebras.models import VISION_MODELS, model_label  # noqa: E402
+from dku_cerebras.models import (  # noqa: E402
+    TOOL_IMAGE_MODELS,
+    VISION_MODELS,
+    image_support,
+    model_label,
+)
 
 
 def _client_returning(monkeypatch, body, status_code=200, base_url=None):
@@ -91,3 +96,32 @@ class TestListModels:
         )
         assert client.list_models() == ["my-tuned-model"]
         assert captured["url"] == "https://my-endpoint/v1/models"
+
+
+class TestImageSupport:
+    """Capability resolution: the catalog, plus two overrides that only widen it."""
+
+    @pytest.mark.parametrize("model_id", sorted(TOOL_IMAGE_MODELS))
+    def test_a_documented_tool_image_model_needs_no_override(self, model_id):
+        assert image_support(model_id) == (True, True)
+
+    def test_qwen_takes_user_images_but_not_tool_images(self):
+        assert image_support("qwen-3.8-27b") == (True, False)
+
+    def test_the_tool_image_override_cannot_contradict_the_catalog(self):
+        """Ticking a box does not change what the Shared endpoint accepts."""
+        assert image_support("qwen-3.8-27b", force_tool_images=True) == (True, False)
+
+    def test_an_unknown_model_has_no_image_support(self):
+        assert image_support("gpt-oss-120b") == (False, False)
+
+    def test_an_override_widens_an_unknown_endpoint(self):
+        assert image_support("org-custom-endpoint", force_images=True) == (True, False)
+
+    def test_enabling_tool_images_implies_user_images(self):
+        """Every endpoint taking an image in a tool result takes one in a user message."""
+        assert image_support("org-gemma-endpoint", force_tool_images=True) == (True, True)
+
+    def test_the_pair_is_readable_by_name(self):
+        support = image_support("gemma-4-31b")
+        assert support.user_messages is True and support.tool_results is True

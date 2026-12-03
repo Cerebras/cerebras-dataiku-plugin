@@ -131,24 +131,24 @@ class TestSetConfig:
         assert llm.model == "gpt-oss-120b"
         assert llm.client.api_key == "csk-test"
         assert llm.client.base_url == "https://api.cerebras.ai/v1"
-        assert llm.supports_images is False
+        assert llm.image_support.user_messages is False
 
     def test_vision_model_enables_images_without_the_checkbox(self):
         llm = CerebrasLLM()
         llm.set_config(_config(model="qwen-3.8-27b"), {})
-        assert llm.supports_images is True
+        assert llm.image_support.user_messages is True
 
     def test_a_free_text_model_id_is_trimmed(self):
         llm = CerebrasLLM()
         llm.set_config(_config(model="  my-tuned-model  "), {})
         assert llm.model == "my-tuned-model"
-        assert llm.supports_images is False
+        assert llm.image_support.user_messages is False
 
     def test_the_checkbox_forces_images_on_for_an_unrecognised_model(self):
         # Any model the plugin has no vision information about.
         llm = CerebrasLLM()
         llm.set_config(_config(model="some-future-vision-model", supports_images=True), {})
-        assert llm.supports_images is True
+        assert llm.image_support.user_messages is True
 
     def test_a_blank_model_fails_fast(self):
         llm = CerebrasLLM()
@@ -629,3 +629,61 @@ class TestTracingNeverBreaksCompletions:
             events.append("footer" if "footer" in chunk else "text")
 
         assert events == ["begin", "text", "end", "footer"]
+
+
+class TestCapabilitiesFollowTheModelThatServes:
+    """Extra payload fields can redirect the request; everything must follow it."""
+
+    RESPONSE = {"choices": [{"message": {"content": "ok"}}]}
+    SCREENSHOT = {"type": "IMAGE_INLINE", "inlineImage": "iVBORw0KGgoAAAA"}
+
+    def test_a_redirected_model_is_the_one_sent_and_traced(self, monkeypatch):
+        llm, sent = _llm(monkeypatch, response=self.RESPONSE,
+                         extra_body={"model": "kimi-k3"})
+        trace = FakeTrace()
+        llm.process({"messages": []}, {}, trace)
+
+        assert sent["payload"]["model"] == "kimi-k3"
+        assert trace.spans[0][1].attributes["model"] == "kimi-k3"
+
+    def test_a_redirect_to_a_vision_model_enables_images(self, monkeypatch):
+        """The capability check reads the served model, not the form field."""
+        llm, sent = _llm(monkeypatch, response=self.RESPONSE, model="gpt-oss-120b",
+                         extra_body={"model": "gemma-4-31b"})
+        llm.process({"messages": [{"role": "user", "parts": [self.SCREENSHOT]}]}, {},
+                    FakeTrace())
+        assert sent["payload"]["messages"][0]["content"][0]["type"] == "image_url"
+
+    def test_user_and_tool_images_agree_about_the_served_model(self, monkeypatch):
+        """The two used to disagree: tool images followed the redirect, user images did not."""
+        llm, sent = _llm(monkeypatch, response=self.RESPONSE, model="gpt-oss-120b",
+                         extra_body={"model": "gemma-4-31b"})
+        llm.process({"messages": [
+            {"role": "user", "parts": [self.SCREENSHOT]},
+            {"role": "assistant", "toolCalls": [
+                {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+            {"role": "tool", "toolOutputs": [{"callId": "c1", "parts": [self.SCREENSHOT]}]},
+        ]}, {}, FakeTrace())
+
+        messages = sent["payload"]["messages"]
+        assert messages[0]["content"][0]["type"] == "image_url"
+        assert messages[2]["content"][0]["type"] == "image_url"
+
+    def test_a_redirect_away_from_a_vision_model_withdraws_images(self, monkeypatch):
+        llm, sent = _llm(monkeypatch, response=self.RESPONSE, model="gemma-4-31b",
+                         extra_body={"model": "gpt-oss-120b"})
+        with pytest.raises(ValueError, match="not configured for a"):
+            llm.process({"messages": [{"role": "user", "parts": [self.SCREENSHOT]}]}, {},
+                        FakeTrace())
+        assert "payload" not in sent
+
+    def test_capabilities_are_resolved_once_not_per_request(self, monkeypatch):
+        """Every other connection setting is settled in set_config; these are too."""
+        llm, _ = _llm(monkeypatch, response=self.RESPONSE, model="gemma-4-31b")
+        assert llm.image_support == (True, True)
+        assert llm.served_model == "gemma-4-31b"
+
+        # Mutating the raw config afterwards must not change behaviour mid-flight.
+        llm.config["supports_tool_images"] = False
+        llm.config["model"] = "gpt-oss-120b"
+        assert llm.image_support.tool_results is True
