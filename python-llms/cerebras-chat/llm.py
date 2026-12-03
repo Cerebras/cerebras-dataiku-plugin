@@ -6,6 +6,7 @@ with the values from llm.json, then process() / process_stream() per completion.
 
 import logging
 import time
+from contextlib import contextmanager
 
 # Provided by DSS at runtime and not installable from PyPI -- never add it to a
 # requirements file.
@@ -19,6 +20,43 @@ from dku_cerebras.mapping import (build_payload, parse_completion,
 from dku_cerebras.models import VISION_MODELS
 
 logger = logging.getLogger(__name__)
+
+
+def _now_ms():
+    """Wall-clock milliseconds, the unit DSS span timestamps are in."""
+    return int(time.time() * 1000)
+
+
+@contextmanager
+def _traced(trace, name):
+    """Yield a DSS trace span named `name`, or None if tracing is unavailable.
+
+    Spans are begun and ended explicitly rather than with the span's own context
+    manager, because process_stream() has to close its span at a point the `with`
+    block cannot express -- see the footer handling there.
+
+    Every call into the tracing API is guarded, and a span that fails to start
+    degrades to None rather than propagating: tracing is observability, never a
+    reason to fail the completion it was only meant to describe.
+    """
+    span = None
+    started = False
+    try:
+        span = trace.subspan(name)
+        span.begin(_now_ms())
+        started = True
+    except Exception:
+        logger.debug("Could not start trace span '%s'", name, exc_info=True)
+
+    try:
+        yield span
+    finally:
+        # Only end a span that actually began; DSS rejects the mismatch.
+        if started:
+            try:
+                span.end(_now_ms())
+            except Exception:
+                logger.debug("Could not end trace span '%s'", name, exc_info=True)
 
 
 def _set_trace_attributes(span, attributes):
@@ -99,7 +137,7 @@ class CerebrasLLM(BaseLLM):
     def process(self, query, settings, trace):
         payload = self._build_payload(query, settings)
 
-        with trace.subspan("Cerebras chat completion") as span:
+        with _traced(trace, "Cerebras chat completion") as span:
             _set_trace_attributes(span, {
                 "model": self.model,
                 "messageCount": len(payload.get("messages", [])),
@@ -128,9 +166,8 @@ class CerebrasLLM(BaseLLM):
     def process_stream(self, query, settings, trace):
         payload = self._build_payload(query, settings)
 
-        span = trace.subspan("Cerebras chat completion (streaming)")
-        span.begin(int(time.time() * 1000))
-        try:
+        footer = None
+        with _traced(trace, "Cerebras chat completion (streaming)") as span:
             _set_trace_attributes(span, {
                 "model": self.model,
                 "messageCount": len(payload.get("messages", [])),
@@ -139,7 +176,6 @@ class CerebrasLLM(BaseLLM):
 
             response = self.client.stream_chat_completion(payload)
             try:
-                footer = None
                 for chunk in stream_to_dataiku_chunks(
                     response.iter_lines(),
                     reasoning_visibility=self.reasoning_visibility,
@@ -151,9 +187,8 @@ class CerebrasLLM(BaseLLM):
                     yield chunk
             finally:
                 response.close()
-        finally:
-            span.end(int(time.time() * 1000))
 
-        # DSS serializes the trace as soon as it receives the footer.
+        # Held back until the span has closed above: DSS serializes the trace as
+        # soon as it receives the footer.
         if footer is not None:
             yield footer

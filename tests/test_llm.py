@@ -46,13 +46,6 @@ class FakeSpan(object):
         self.attributes = {}
         self.start = self.finish = None
 
-    def __enter__(self):
-        self.begin(int(time.time() * 1000))
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        self.end(int(time.time() * 1000))
-
     def begin(self, timestamp):
         self.start = timestamp
 
@@ -514,3 +507,125 @@ class TestReasoningIsWithheldByDefault:
         result = llm.process({"messages": []}, {}, FakeTrace())
         assert result["text"].startswith("<thinking>")
         assert result["artifacts"]
+
+
+class TestTracingNeverBreaksCompletions:
+    """A span is a description of the work, never a precondition for doing it.
+
+    Each stub below breaks the tracing API at a different point. DSS has moved
+    this API before, and a connection must keep answering when it does.
+    """
+
+    RESPONSE = {"choices": [{"message": {"content": "pong"}}]}
+    LINES = ['data: {"choices":[{"delta":{"content":"pong"}}]}', "data: [DONE]"]
+
+    class NoSubspan(object):
+        def subspan(self, name):
+            raise RuntimeError("tracing API changed")
+
+    class NoBegin(object):
+        """A span predating explicit begin()/end()."""
+        class Span(object):
+            def __init__(self):
+                self.attributes = {}
+
+        def __init__(self):
+            self.span = self.Span()
+
+        def subspan(self, name):
+            return self.span
+
+    class EndExplodes(object):
+        class Span(object):
+            def __init__(self):
+                self.attributes = {}
+
+            def begin(self, timestamp):
+                pass
+
+            def end(self, timestamp):
+                raise RuntimeError("span already closed")
+
+        def __init__(self):
+            self.span = self.Span()
+
+        def subspan(self, name):
+            return self.span
+
+    class AttributesExplode(object):
+        class Span(object):
+            def __init__(self):
+                self.attributes = None  # writing to it raises
+
+            def begin(self, timestamp):
+                pass
+
+            def end(self, timestamp):
+                pass
+
+        def __init__(self):
+            self.span = self.Span()
+
+        def subspan(self, name):
+            return self.span
+
+    TRACES = [NoSubspan, NoBegin, EndExplodes, AttributesExplode]
+
+    @pytest.mark.parametrize("trace_class", TRACES, ids=[t.__name__ for t in TRACES])
+    def test_a_broken_trace_still_completes(self, monkeypatch, trace_class):
+        llm, _ = _llm(monkeypatch, response=self.RESPONSE)
+        result = llm.process({"messages": [{"role": "user", "content": "ping"}]}, {},
+                             trace_class())
+        assert result["text"] == "pong"
+
+    @pytest.mark.parametrize("trace_class", TRACES, ids=[t.__name__ for t in TRACES])
+    def test_a_broken_trace_still_streams(self, monkeypatch, trace_class):
+        llm, _ = _llm(monkeypatch, stream_lines=self.LINES)
+        chunks = list(llm.process_stream({"messages": []}, {}, trace_class()))
+        assert "".join(c["text"] for c in chunks if "text" in c) == "pong"
+        assert "footer" in chunks[-1]
+
+    def test_a_span_that_cannot_begin_is_never_ended(self, monkeypatch):
+        """Ending a span DSS never began is itself an error; don't trade one for another."""
+        ended = []
+
+        class Span(object):
+            attributes = {}
+
+            def begin(self, timestamp):
+                raise RuntimeError("cannot begin")
+
+            def end(self, timestamp):
+                ended.append(timestamp)
+
+        class Trace(object):
+            def subspan(self, name):
+                return Span()
+
+        llm, _ = _llm(monkeypatch, response=self.RESPONSE)
+        assert llm.process({"messages": []}, {}, Trace())["text"] == "pong"
+        assert ended == []
+
+    def test_the_span_closes_before_the_footer_is_yielded(self, monkeypatch):
+        """DSS serializes the trace on footer receipt, so ordering is load-bearing."""
+        events = []
+
+        class Span(object):
+            def __init__(self):
+                self.attributes = {}
+
+            def begin(self, timestamp):
+                events.append("begin")
+
+            def end(self, timestamp):
+                events.append("end")
+
+        class Trace(object):
+            def subspan(self, name):
+                return Span()
+
+        llm, _ = _llm(monkeypatch, stream_lines=self.LINES)
+        for chunk in llm.process_stream({"messages": []}, {}, Trace()):
+            events.append("footer" if "footer" in chunk else "text")
+
+        assert events == ["begin", "text", "end", "footer"]
