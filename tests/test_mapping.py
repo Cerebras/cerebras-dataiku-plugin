@@ -229,13 +229,23 @@ class TestBuildPayload:
         payload = build_payload("gpt-oss-120b", self.QUERY, {"temperature": 0})
         assert payload["temperature"] == 0
 
+    NAMED = {"type": "function", "function": {"name": "multiply"}}
+
     @pytest.mark.parametrize("choice,expected", [
         ({"type": "auto"}, "auto"),
         ({"type": "none"}, "none"),
         ({"type": "required"}, "required"),
-        ({"type": "tool_name", "name": "multiply"},
-         {"type": "function", "function": {"name": "multiply"}}),
-    ], ids=["auto", "none", "required", "named-tool"])
+        ({"type": "tool_name", "name": "multiply"}, NAMED),
+        # DSS has sent these uppercase, and _build_tool_choice still lowercases.
+        ({"type": "AUTO"}, "auto"),
+        ({"type": "Tool_Name", "name": "multiply"}, NAMED),
+        ({"type": "FUNCTION", "name": "multiply"}, NAMED),
+        ({"type": "tool", "function": {"name": "multiply"}}, NAMED),
+        # The bare-string form.
+        ("auto", "auto"),
+        ("REQUIRED", "required"),
+    ], ids=["auto", "none", "required", "named-tool", "upper-auto", "mixed-case-named",
+            "legacy-function", "legacy-tool", "bare-string", "bare-string-upper"])
     def test_tool_choice_variants(self, choice, expected):
         tools = [{"type": "function", "function": {"name": "multiply", "parameters": {}}}]
         payload = build_payload("m", self.QUERY, {"tools": tools, "toolChoice": choice})
@@ -717,3 +727,58 @@ class TestImagePartsAreNeverSilentlyDropped:
         with pytest.raises(UnsupportedPromptError, match="does not accept remote image URLs"):
             build_messages([{"role": "user", "parts": [{"type": "IMAGE_URI"}]}],
                            supports_images=True)
+
+
+class TestEmptyToolTextIsDroppedConsistently:
+    """An empty text part says nothing whichever shape the content takes."""
+
+    PNG = {"type": "IMAGE_INLINE", "inlineImage": "iVBORw0KGgoX"}
+
+    def test_dropped_from_the_string_form(self):
+        messages = build_messages([{"role": "tool", "toolOutputs": [{
+            "callId": "c1", "output": "",
+            "parts": [{"type": "TEXT", "text": ""}, {"type": "TEXT", "text": "done"}],
+        }]}])
+        assert messages[0]["content"] == "done"
+
+    def test_dropped_from_the_parts_form_too(self):
+        """This used to send `{"type": "text", "text": ""}` alongside the image."""
+        messages = build_messages([{"role": "tool", "toolOutputs": [{
+            "callId": "c1", "output": "",
+            "parts": [{"type": "TEXT", "text": ""}, self.PNG],
+        }]}], supports_tool_images=True)
+        assert messages[0]["content"] == [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoX"}},
+        ]
+
+    def test_real_text_still_survives_alongside_an_image(self):
+        messages = build_messages([{"role": "tool", "toolOutputs": [{
+            "callId": "c1", "output": "Captured.",
+            "parts": [{"type": "TEXT", "text": ""}, self.PNG, {"type": "TEXT", "text": "After"}],
+        }]}], supports_tool_images=True)
+        assert messages[0]["content"] == [
+            {"type": "text", "text": "Captured."},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoX"}},
+            {"type": "text", "text": "After"},
+        ]
+
+
+class TestReasoningArtifactId:
+    def test_the_id_is_derived_from_the_completion_not_equal_to_it(self):
+        result = parse_completion(
+            {"id": "chatcmpl-1",
+             "choices": [{"message": {"content": "42", "reasoning": "hmm"}}]},
+            reasoning_visibility=ARTIFACT,
+        )
+        assert result["artifacts"][0]["id"] == "chatcmpl-1-reasoning"
+
+    def test_a_completion_without_an_id_still_gets_a_stable_one(self):
+        lines = [
+            _sse({"choices": [{"delta": {"reasoning": "a"}}]}),
+            _sse({"choices": [{"delta": {"reasoning": "b"}}]}),
+            "data: [DONE]",
+        ]
+        ids = [c["artifacts"][0]["id"] for c in
+               stream_to_dataiku_chunks(lines, reasoning_visibility=ARTIFACT)
+               if "artifacts" in c]
+        assert len(set(ids)) == 1 and ids[0]

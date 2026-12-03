@@ -202,8 +202,8 @@ A few details that are useful to know when designing prompts and pipelines:
   download an image that a prompt references by URL: fetching a prompt-supplied address
   would have the Dataiku backend make requests on the prompt author's behalf, including to
   hosts only the backend can reach. A remote URL, an unsupported format such as GIF or
-  WebP, or an image in a role the endpoint does not support is rejected before the request goes out, with a
-  message saying what to change. See the
+  WebP, or an image in a role the endpoint does not support is rejected before the
+  request goes out, with a message saying what to change. See the
   [Cerebras image input documentation](https://inference-docs.cerebras.ai/capabilities/image-inputs).
 - **Token usage** is reported for every non-streaming request. For streaming requests, usage
   is reported as sent by the API in the final stream event.
@@ -225,6 +225,8 @@ Plugin activity is written to the Dataiku backend log. For more detail, set
 | `Cerebras API returned 404` | Check the model ID against the [model catalog](https://inference-docs.cerebras.ai/models/overview), and that the Base URL ends in `/v1` |
 | `Cerebras API returned 429` | Rate limit reached. Increase **Max retries**, or review your [rate limits](https://inference-docs.cerebras.ai/support/rate-limits) |
 | `Cerebras API returned 400: Model ... does not support image inputs` | The model is not vision-capable. Switch to a vision model such as `qwen-3.8-27b` |
+| `This connection does not support images in tool results` | The model accepts images in user messages only. Use a Dedicated endpoint for `gemma-4-31b`, `kimi-k2.7-code`, `kimi-k3` or `kimi-k3.1-pro`, or have the tool return text |
+| `This prompt carries an image part of type ...` | The prompt uses an image part this plugin does not read. Supply the image inline as a base64 PNG or JPEG |
 | `Cerebras does not accept remote image URLs` | The prompt links to an image. Embed it as a base64 PNG or JPEG data URI instead; the plugin will not download it for you |
 | `Cerebras accepts PNG and JPEG images only` | Convert the image. GIF, WebP and everything else are rejected by the API |
 | Image prompts rejected on a vision model | Enable **Force image input support** on the connection |

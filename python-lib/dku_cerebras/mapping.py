@@ -219,14 +219,23 @@ def _build_content_parts(parts, role, supports_images):
 
 
 def _build_tool_content(tool_output, supports_tool_images):
+    """One tool result as Cerebras `content`: a string, or parts if it has an image.
+
+    DSS supplies the result as an `output` string, a `parts` list, or both; the
+    string comes first because it is the result proper and the parts annotate it.
+    """
     output = tool_output.get("output", "")
     text = output if isinstance(output, str) else json.dumps(output)
     parts = _build_content_parts(tool_output.get("parts") or [], "tool", supports_tool_images)
     if text:
         parts.insert(0, {"type": "text", "text": text})
+
+    # An empty text part says nothing in either shape, so it is dropped in both.
+    parts = [part for part in parts if part["type"] != "text" or part["text"]]
+
     if any(part["type"] == "image_url" for part in parts):
         return parts
-    return "\n".join(part["text"] for part in parts if part["text"])
+    return "\n".join(part["text"] for part in parts)
 
 
 def build_messages(messages, supports_images=False, supports_tool_images=False):
@@ -532,9 +541,20 @@ def _wrap_reasoning(reasoning):
     return "<thinking>\n{}\n</thinking>\n\n".format(reasoning.strip())
 
 
+def _reasoning_artifact_id(completion_id):
+    """A REASONING artifact id, derived from the completion rather than equal to it.
+
+    Deriving leaves room for a second artifact type on the same completion
+    without the two sharing an id. A stream that reports no completion id gets a
+    generated one, which its caller then has to reuse for every delta -- hence
+    deriving the id separately from building the artifact.
+    """
+    return "{}-reasoning".format(completion_id) if completion_id else uuid4().hex
+
+
 def _reasoning_artifact(artifact_id, text):
     return {
-        "id": artifact_id or uuid4().hex,
+        "id": artifact_id,
         "type": "REASONING",
         "parts": [{"type": "TEXT", "index": 0, "text": text}],
     }
@@ -564,7 +584,8 @@ def parse_completion(response_data, reasoning_visibility=DEFAULT_REASONING_VISIB
         reasoning = message.get("reasoning") or ""
         text = message.get("content") or ""
         if reasoning and reasoning_visibility != TRACE_ONLY:
-            result["artifacts"] = [_reasoning_artifact(response_data.get("id"), reasoning)]
+            result["artifacts"] = [_reasoning_artifact(
+                _reasoning_artifact_id(response_data.get("id")), reasoning)]
             if reasoning_visibility == ARTIFACT_AND_TEXT:
                 text = _wrap_reasoning(reasoning) + text
         result["text"] = text
@@ -631,7 +652,8 @@ def stream_to_dataiku_chunks(lines, reasoning_visibility=DEFAULT_REASONING_VISIB
     usage = None
     finish_reason = None
     reasoning_open = False
-    reasoning_id = None
+    completion_id = None
+    reasoning_artifact_id = None
 
     for raw_line in lines:
         line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
@@ -640,7 +662,7 @@ def stream_to_dataiku_chunks(lines, reasoning_visibility=DEFAULT_REASONING_VISIB
             continue
         if chunk.get("_done"):
             break
-        reasoning_id = reasoning_id or chunk.get("id")
+        completion_id = completion_id or chunk.get("id")
 
         # Usage arrives on the terminal chunk, which may carry no choices.
         if chunk.get("usage"):
@@ -656,9 +678,13 @@ def stream_to_dataiku_chunks(lines, reasoning_visibility=DEFAULT_REASONING_VISIB
 
             reasoning = delta.get("reasoning")
             if reasoning and reasoning_visibility != TRACE_ONLY:
-                artifact = _reasoning_artifact(reasoning_id, reasoning)
-                reasoning_id = artifact["id"]
-                yield {"type": "content", "artifacts": [artifact]}
+                # Derived once: every delta of one completion's reasoning has to
+                # carry the same id for DSS to associate them.
+                reasoning_artifact_id = (
+                    reasoning_artifact_id or _reasoning_artifact_id(completion_id)
+                )
+                yield {"type": "content", "artifacts": [
+                    _reasoning_artifact(reasoning_artifact_id, reasoning)]}
                 if reasoning_visibility == ARTIFACT_AND_TEXT:
                     if not reasoning_open:
                         yield {"text": "<thinking>\n"}

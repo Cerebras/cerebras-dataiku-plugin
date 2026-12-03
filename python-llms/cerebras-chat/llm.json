@@ -64,7 +64,8 @@
       "label": "Enable images in tool results for custom endpoint IDs",
       "type": "BOOLEAN",
       "defaultValue": false,
-      "description": "Enable this for an organization-specific Dedicated endpoint ID that accepts images in tool messages. Documented tool-image models are detected automatically. Qwen 3.8 27B accepts images only in user messages."
+      "description": "Enable this for an organization-specific Dedicated endpoint ID that accepts images in tool messages. Documented tool-image models are detected automatically. Qwen 3.8 27B accepts images only in user messages, and ticking this does not change that.",
+      "mandatory": false
     },
     {
       "name": "reasoning_effort",

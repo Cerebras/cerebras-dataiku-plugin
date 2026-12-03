@@ -8,7 +8,6 @@ are the ones llm.py reads, and that process()/process_stream() honour them.
 import json
 import os
 import sys
-import time
 import types
 
 import pytest
@@ -118,7 +117,7 @@ def _llm(monkeypatch, response=None, stream_lines=None, **config_overrides):
 
 def _expected_reasoning(text):
     return {
-        "id": "chatcmpl-1",
+        "id": "chatcmpl-1-reasoning",
         "type": "REASONING",
         "parts": [{"type": "TEXT", "index": 0, "text": text}],
     }
