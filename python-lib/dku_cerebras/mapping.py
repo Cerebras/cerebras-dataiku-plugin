@@ -12,8 +12,6 @@ import logging
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .models import TOOL_IMAGE_MODELS
-
 logger = logging.getLogger(__name__)
 
 # Dataiku CompletionSettings key -> Cerebras payload key, for settings that map 1:1.
@@ -50,7 +48,29 @@ _BASE64_SIGNATURES = (
 
 _DATA_URI_SCHEME = "data:"
 
+# Prompt parts that carry an image. IMAGE_URL is the older DSS spelling of
+# IMAGE_URI; both are handled because a plugin outlives the DSS version it was
+# written against.
+_IMAGE_PART_TYPES = ("IMAGE_INLINE", "IMAGE_URL", "IMAGE_URI")
+
+# An unrecognised part is skipped, which is right for a part that does not change
+# the answer and wrong for one that does. DSS has renamed image parts before, so
+# anything announcing itself as an image is rejected loudly instead.
+_IMAGE_PART_MARKER = "IMAGE"
+
 STREAM_DONE_SENTINEL = "[DONE]"
+
+# How much of the model's reasoning a connection hands back to its callers.
+# Reasoning routinely restates the system prompt and quotes retrieved documents
+# verbatim, so it is withheld unless an administrator asks for it -- see
+# reasoning_visibility_from_config().
+TRACE_ONLY = "TRACE_ONLY"
+ARTIFACT = "ARTIFACT"
+ARTIFACT_AND_TEXT = "ARTIFACT_AND_TEXT"
+
+REASONING_VISIBILITIES = frozenset([TRACE_ONLY, ARTIFACT, ARTIFACT_AND_TEXT])
+
+DEFAULT_REASONING_VISIBILITY = TRACE_ONLY
 
 
 class UnsupportedPromptError(ValueError):
@@ -136,7 +156,15 @@ def _build_content_parts(parts, role, supports_images):
             content_parts.append({"type": "text", "text": part.get("text", "")})
             continue
 
-        if part_type not in ("IMAGE_INLINE", "IMAGE_URI"):
+        if part_type not in _IMAGE_PART_TYPES:
+            if part_type and _IMAGE_PART_MARKER in part_type.upper():
+                # Dropping this would send the request anyway and let the model
+                # answer about an image it never received.
+                raise UnsupportedPromptError(
+                    "This prompt carries an image part of type '{}', which this plugin does "
+                    "not know how to read. Supply the image as an inline base64 PNG or JPEG "
+                    "instead. See {}".format(part_type, IMAGE_INPUTS_DOC_URL)
+                )
             logger.warning("Ignoring unsupported prompt part of type %s", part_type)
             continue
 
@@ -164,7 +192,10 @@ def _build_content_parts(parts, role, supports_images):
                 raise _unsupported_format_error(mime_type)
             url = "data:{};base64,{}".format(mime_type, inline_image)
         else:
-            source_url = part.get("imageUrl") or ""
+            # `imageUrl` is what DSS serializes; `url` and `uri` are older
+            # spellings. Reading all three means a DSS version this plugin was
+            # not built against loses an error message, not the image.
+            source_url = part.get("imageUrl") or part.get("url") or part.get("uri") or ""
             if not source_url.startswith(_DATA_URI_SCHEME):
                 # The API does not fetch remote images, and neither does this plugin:
                 # downloading a URL chosen by whoever wrote the prompt would make the
@@ -188,14 +219,23 @@ def _build_content_parts(parts, role, supports_images):
 
 
 def _build_tool_content(tool_output, supports_tool_images):
+    """One tool result as Cerebras `content`: a string, or parts if it has an image.
+
+    DSS supplies the result as an `output` string, a `parts` list, or both; the
+    string comes first because it is the result proper and the parts annotate it.
+    """
     output = tool_output.get("output", "")
     text = output if isinstance(output, str) else json.dumps(output)
     parts = _build_content_parts(tool_output.get("parts") or [], "tool", supports_tool_images)
     if text:
         parts.insert(0, {"type": "text", "text": text})
+
+    # An empty text part says nothing in either shape, so it is dropped in both.
+    parts = [part for part in parts if part["type"] != "text" or part["text"]]
+
     if any(part["type"] == "image_url" for part in parts):
         return parts
-    return "\n".join(part["text"] for part in parts if part["text"])
+    return "\n".join(part["text"] for part in parts)
 
 
 def build_messages(messages, supports_images=False, supports_tool_images=False):
@@ -360,17 +400,16 @@ def build_payload(model, query, settings, supports_images=False, reasoning_effor
 
     The `stream` field is deliberately absent: CerebrasClient sets it, so it cannot
     disagree with the HTTP read mode.
+
+    Capabilities arrive decided. Which model actually serves the request is a
+    connection-level question -- extra payload fields can redirect it -- and is
+    settled in set_config(), so nothing here has to know the catalog.
     """
     settings = settings or {}
-    extra_fields = coerce_extra_body(extra_body)
-    endpoint_model = extra_fields.get("model", model)
-    tool_images = endpoint_model in TOOL_IMAGE_MODELS or (
-        supports_tool_images and endpoint_model != "qwen-3.8-27b"
-    )
 
     payload = {
         "model": model,
-        "messages": build_messages(query.get("messages"), supports_images, tool_images),
+        "messages": build_messages(query.get("messages"), supports_images, supports_tool_images),
     }
 
     for dss_key, cerebras_key in SIMPLE_SETTINGS.items():
@@ -398,7 +437,7 @@ def build_payload(model, query, settings, supports_images=False, reasoning_effor
     if reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
 
-    payload.update(extra_fields)
+    payload.update(coerce_extra_body(extra_body))
     return payload
 
 
@@ -413,41 +452,121 @@ def _usage_to_dataiku(usage):
     return {"promptTokens": prompt_tokens, "completionTokens": completion_tokens}
 
 
+def _log_prob_entry(entry):
+    """One scored token as DSS wants it, or None when the entry is unusable.
+
+    A score with no token to attach it to, and a token with no score, each say
+    nothing. Defaulting the missing half would say something false -- a logProb
+    of 0.0 reads as "certain" -- so the entry is dropped instead.
+    """
+    if not isinstance(entry, dict):
+        return None
+    token = entry.get("token")
+    log_prob = entry.get("logprob")
+    if not isinstance(token, str) or not isinstance(log_prob, (int, float)):
+        return None
+    return {"token": token, "logProb": log_prob}
+
+
+def _log_prob_entries(entries):
+    """Map a list of scored tokens, dropping the ones that are unusable."""
+    if not isinstance(entries, list):
+        return []
+    mapped = (_log_prob_entry(entry) for entry in entries)
+    return [entry for entry in mapped if entry is not None]
+
+
 def _log_probs_to_dataiku(logprobs):
-    """Map the output token scores and alternatives on a Cerebras choice."""
-    tokens = (logprobs or {}).get("content")
-    if tokens is None:
+    """Map the output token scores and alternatives on a Cerebras choice.
+
+    Returns `{}` when there is nothing to report, so callers can merge the result
+    unconditionally and a chunk carrying no scores is not emitted at all.
+
+    Malformed entries are dropped rather than raised on. These are scores for an
+    answer the model has already produced -- and, when streaming, partly
+    delivered -- so losing them must not take the answer down with them.
+    """
+    tokens = logprobs.get("content") if isinstance(logprobs, dict) else None
+    if not isinstance(tokens, list):
         return {}
-    return {"logProbs": [
-        {
-            "token": token["token"],
-            "logProb": token["logprob"],
-            "topLogProbs": [
-                {"token": candidate["token"], "logProb": candidate["logprob"]}
-                for candidate in (token.get("top_logprobs") or [])
-            ],
-        }
-        for token in tokens
-    ]}
+
+    scored = []
+    for entry in tokens:
+        token = _log_prob_entry(entry)
+        if token is None:
+            continue
+        token["topLogProbs"] = _log_prob_entries(entry.get("top_logprobs"))
+        scored.append(token)
+
+    dropped = len(tokens) - len(scored)
+    if dropped:
+        logger.warning(
+            "Ignored %d Cerebras token log probabilities missing a token or a score.", dropped
+        )
+    return {"logProbs": scored} if scored else {}
+
+
+def reasoning_visibility_from_config(config):
+    """How much reasoning this connection returns to its callers.
+
+    Returning reasoning is opt-in. A model's reasoning routinely restates the
+    system prompt and quotes retrieved documents, so a connection that has never
+    been told what to do with it must keep behaving as it did before artifacts
+    existed: on the trace, never in the response.
+
+    `include_reasoning_in_text` is the pre-artifact boolean this setting replaces.
+    Connections saved while it was the only control still carry it, so it is
+    honoured as the fallback -- an administrator who already chose to show
+    reasoning to callers keeps that, and everyone else keeps trace-only.
+    """
+    raw = config.get("reasoning_visibility")
+    name = raw.strip().upper() if isinstance(raw, str) else ""
+
+    if name in REASONING_VISIBILITIES:
+        return name
+    if name:
+        # Unlike an unrecognised credential mode, this cannot fail closed by
+        # raising: the safe state *is* the fallback, and refusing to answer over a
+        # cosmetic setting would be the worse outcome.
+        logger.warning(
+            "Unrecognised reasoning visibility '%s'; falling back to %s.",
+            raw, DEFAULT_REASONING_VISIBILITY,
+        )
+    if config.get("include_reasoning_in_text"):
+        return ARTIFACT_AND_TEXT
+    return DEFAULT_REASONING_VISIBILITY
 
 
 def _wrap_reasoning(reasoning):
     return "<thinking>\n{}\n</thinking>\n\n".format(reasoning.strip())
 
 
+def _reasoning_artifact_id(completion_id):
+    """A REASONING artifact id, derived from the completion rather than equal to it.
+
+    Deriving leaves room for a second artifact type on the same completion
+    without the two sharing an id. A stream that reports no completion id gets a
+    generated one, which its caller then has to reuse for every delta -- hence
+    deriving the id separately from building the artifact.
+    """
+    return "{}-reasoning".format(completion_id) if completion_id else uuid4().hex
+
+
 def _reasoning_artifact(artifact_id, text):
     return {
-        "id": artifact_id or uuid4().hex,
+        "id": artifact_id,
         "type": "REASONING",
         "parts": [{"type": "TEXT", "index": 0, "text": text}],
     }
 
 
-def parse_completion(response_data, include_reasoning_in_text=False):
+def parse_completion(response_data, reasoning_visibility=DEFAULT_REASONING_VISIBILITY):
     """Turn a Cerebras chat completion into a Dataiku CompletionResponse.
 
-    Returns text, token counts, tool calls, finish reason and any reasoning artifact.
-    The caller also uses the private `_reasoning` field to populate the trace.
+    Returns text, token counts, tool calls, finish reason and, when
+    `reasoning_visibility` allows it, a reasoning artifact. The private
+    `_reasoning` field is always populated: it is how the caller reaches the
+    trace, which is the one place reasoning goes under every visibility.
     """
     result = {
         "text": "",
@@ -464,9 +583,10 @@ def parse_completion(response_data, include_reasoning_in_text=False):
 
         reasoning = message.get("reasoning") or ""
         text = message.get("content") or ""
-        if reasoning:
-            result["artifacts"] = [_reasoning_artifact(response_data.get("id"), reasoning)]
-            if include_reasoning_in_text:
+        if reasoning and reasoning_visibility != TRACE_ONLY:
+            result["artifacts"] = [_reasoning_artifact(
+                _reasoning_artifact_id(response_data.get("id")), reasoning)]
+            if reasoning_visibility == ARTIFACT_AND_TEXT:
                 text = _wrap_reasoning(reasoning) + text
         result["text"] = text
         result["_reasoning"] = reasoning
@@ -518,18 +638,22 @@ def _merge_tool_call_deltas(accumulator, deltas):
             slot["function"]["arguments"] += function["arguments"]
 
 
-def stream_to_dataiku_chunks(lines, include_reasoning_in_text=False):
+def stream_to_dataiku_chunks(lines, reasoning_visibility=DEFAULT_REASONING_VISIBILITY):
     """Convert an SSE line iterator into the chunk dicts DSS expects.
 
-    Yields text and reasoning artifact deltas, then one `{"toolCalls": [...]}` once
-    every call is fully assembled, then a final `{"footer": {...}}` carrying the
-    token counts and finish reason.
+    Yields text and, when `reasoning_visibility` allows it, reasoning artifact
+    deltas, then one `{"toolCalls": [...]}` once every call is fully assembled,
+    then a final `{"footer": {...}}` carrying the token counts and finish reason.
+
+    Streaming has no trace hook for reasoning, so TRACE_ONLY discards it here
+    rather than recording it anywhere.
     """
     tool_calls = {}
     usage = None
     finish_reason = None
     reasoning_open = False
-    reasoning_id = None
+    completion_id = None
+    reasoning_artifact_id = None
 
     for raw_line in lines:
         line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
@@ -538,7 +662,7 @@ def stream_to_dataiku_chunks(lines, include_reasoning_in_text=False):
             continue
         if chunk.get("_done"):
             break
-        reasoning_id = reasoning_id or chunk.get("id")
+        completion_id = completion_id or chunk.get("id")
 
         # Usage arrives on the terminal chunk, which may carry no choices.
         if chunk.get("usage"):
@@ -553,11 +677,15 @@ def stream_to_dataiku_chunks(lines, include_reasoning_in_text=False):
             delta = choice.get("delta") or {}
 
             reasoning = delta.get("reasoning")
-            if reasoning:
-                artifact = _reasoning_artifact(reasoning_id, reasoning)
-                reasoning_id = artifact["id"]
-                yield {"type": "content", "artifacts": [artifact]}
-                if include_reasoning_in_text:
+            if reasoning and reasoning_visibility != TRACE_ONLY:
+                # Derived once: every delta of one completion's reasoning has to
+                # carry the same id for DSS to associate them.
+                reasoning_artifact_id = (
+                    reasoning_artifact_id or _reasoning_artifact_id(completion_id)
+                )
+                yield {"type": "content", "artifacts": [
+                    _reasoning_artifact(reasoning_artifact_id, reasoning)]}
+                if reasoning_visibility == ARTIFACT_AND_TEXT:
                     if not reasoning_open:
                         yield {"text": "<thinking>\n"}
                         reasoning_open = True

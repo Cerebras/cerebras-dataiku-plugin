@@ -14,7 +14,7 @@ no code changes to your existing projects.
 | **Streaming** | Token-by-token responses in Prompt Studios and Answers |
 | **Tool calling** | Multi-turn tool use, including parallel tool calls, in both streaming and non-streaming modes |
 | **Structured outputs** | JSON object and JSON schema response formats |
-| **Reasoning** | Configurable reasoning effort, with model reasoning returned as a separate `REASONING` artifact |
+| **Reasoning** | Configurable reasoning effort, with reasoning returned as a separate `REASONING` artifact when the connection opts in |
 | **Vision** | Inline PNG and JPEG prompts on vision-capable models |
 | **Usage reporting** | Prompt and completion token counts surfaced to the LLM Mesh |
 | **Credentials** | One admin-managed key for everyone, or an individual key per user |
@@ -89,7 +89,7 @@ API key — one per model, or per team.
 | **Force image input support** | Off | Enables image prompts for a vision-capable model the plugin does not recognize yet. Well-known vision models are detected automatically. Does not relax the PNG/JPEG or inline-only rules |
 | **Enable images in tool results for custom endpoint IDs** | Off | Enable for a Dedicated endpoint with an organization-specific model ID that accepts images in tool messages. The plugin recognizes the documented Gemma and Kimi tool-image model IDs automatically |
 | **Reasoning effort** | Model default | `none`, `low`, `medium` or `high`. Controls how much the model reasons before answering, on models that support it |
-| **Include reasoning in the answer** | Off | When enabled, also prefixes the answer text with the model's reasoning inside `<thinking>` tags |
+| **Reasoning visibility** | Trace only | Whether reasoning is returned to callers. See [Reasoning visibility](#reasoning-visibility) |
 | **Request timeout (s)** | 300 | Maximum time for a single request |
 | **Max retries** | 3 | Automatic retries for rate limits and transient errors, using exponential backoff |
 | **Extra payload fields** | — | Additional Cerebras API parameters to send with every request, such as `prompt_cache_key` or `parallel_tool_calls` |
@@ -136,6 +136,28 @@ curl https://api.cerebras.ai/v1/models \
 To serve several models at once, create one connection per model. Dataiku presents each as a
 separate LLM, so users can pick between them in Prompt Studios and recipes.
 
+### Reasoning visibility
+
+A reasoning model's trace is not a shorter version of its answer. It routinely
+restates the system prompt, quotes retrieved documents verbatim, and works through
+intermediate conclusions the final answer deliberately leaves out. Treat it as
+privileged, and decide per connection who may see it.
+
+| Setting | What callers receive | Where reasoning goes |
+| --- | --- | --- |
+| **Trace only** (default) | Nothing | The Dataiku query trace, for blocking completions. Streaming has no trace hook for reasoning, so it is discarded |
+| **Artifact** | A `REASONING` artifact alongside the answer | The trace, and the response. Streaming sends each update as it arrives |
+| **Artifact and text** | The artifact, plus the reasoning prefixed to the answer in `<thinking>` tags | The trace, and the response |
+
+The default withholds reasoning, so a connection stays closed until an
+administrator opens it. Upgrading an existing connection does not change what its
+callers receive: one that had **Include reasoning in the answer** off stays on
+trace only, and one that had it on moves to **Artifact and text**.
+
+Before choosing **Artifact** or **Artifact and text**, check who can reach the
+connection. Anything in the reasoning becomes visible to every caller — in Prompt
+Studios, in Answers, and through `response.artifacts` in the Python API.
+
 ## Using the connection
 
 Cerebras models appear in the LLM picker throughout Dataiku. No project changes are needed.
@@ -180,16 +202,15 @@ A few details that are useful to know when designing prompts and pipelines:
   download an image that a prompt references by URL: fetching a prompt-supplied address
   would have the Dataiku backend make requests on the prompt author's behalf, including to
   hosts only the backend can reach. A remote URL, an unsupported format such as GIF or
-  WebP, or an image in a role the endpoint does not support is rejected before the request goes out, with a
-  message saying what to change. See the
+  WebP, or an image in a role the endpoint does not support is rejected before the
+  request goes out, with a message saying what to change. See the
   [Cerebras image input documentation](https://inference-docs.cerebras.ai/capabilities/image-inputs).
 - **Token usage** is reported for every non-streaming request. For streaming requests, usage
   is reported as sent by the API in the final stream event.
 - **Rate limits and transient errors are retried automatically** with exponential backoff,
   honoring the `Retry-After` header. Tune this with **Max retries**.
-- When Cerebras returns **reasoning**, the plugin sends it to DSS as a separate
-  `REASONING` artifact. During streaming, the plugin forwards each reasoning update
-  as it arrives. Blocking completions also record the reasoning on the Dataiku query trace.
+- **Reasoning is withheld from callers unless you opt in.** See
+  [Reasoning visibility](#reasoning-visibility).
 
 ## Troubleshooting
 
@@ -204,6 +225,8 @@ Plugin activity is written to the Dataiku backend log. For more detail, set
 | `Cerebras API returned 404` | Check the model ID against the [model catalog](https://inference-docs.cerebras.ai/models/overview), and that the Base URL ends in `/v1` |
 | `Cerebras API returned 429` | Rate limit reached. Increase **Max retries**, or review your [rate limits](https://inference-docs.cerebras.ai/support/rate-limits) |
 | `Cerebras API returned 400: Model ... does not support image inputs` | The model is not vision-capable. Switch to a vision model such as `qwen-3.8-27b` |
+| `This connection does not support images in tool results` | The model accepts images in user messages only. Use a Dedicated endpoint for `gemma-4-31b`, `kimi-k2.7-code`, `kimi-k3` or `kimi-k3.1-pro`, or have the tool return text |
+| `This prompt carries an image part of type ...` | The prompt uses an image part this plugin does not read. Supply the image inline as a base64 PNG or JPEG |
 | `Cerebras does not accept remote image URLs` | The prompt links to an image. Embed it as a base64 PNG or JPEG data URI instead; the plugin will not download it for you |
 | `Cerebras accepts PNG and JPEG images only` | Convert the image. GIF, WebP and everything else are rejected by the API |
 | Image prompts rejected on a vision model | Enable **Force image input support** on the connection |

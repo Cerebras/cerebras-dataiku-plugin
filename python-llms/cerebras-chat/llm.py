@@ -6,6 +6,7 @@ with the values from llm.json, then process() / process_stream() per completion.
 
 import logging
 import time
+from contextlib import contextmanager
 
 # Provided by DSS at runtime and not installable from PyPI -- never add it to a
 # requirements file.
@@ -14,10 +15,48 @@ from dataiku.llm.python import BaseLLM  # type: ignore[import-not-found]
 from dku_cerebras import DEFAULT_BASE_URL
 from dku_cerebras.client import CerebrasClient
 from dku_cerebras.credentials import api_key_from_config
-from dku_cerebras.mapping import build_payload, parse_completion, stream_to_dataiku_chunks
-from dku_cerebras.models import VISION_MODELS
+from dku_cerebras.mapping import (build_payload, coerce_extra_body, parse_completion,
+                                  reasoning_visibility_from_config, stream_to_dataiku_chunks)
+from dku_cerebras.models import image_support
 
 logger = logging.getLogger(__name__)
+
+
+def _now_ms():
+    """Wall-clock milliseconds, the unit DSS span timestamps are in."""
+    return int(time.time() * 1000)
+
+
+@contextmanager
+def _traced(trace, name):
+    """Yield a DSS trace span named `name`, or None if tracing is unavailable.
+
+    Spans are begun and ended explicitly rather than with the span's own context
+    manager, because process_stream() has to close its span at a point the `with`
+    block cannot express -- see the footer handling there.
+
+    Every call into the tracing API is guarded, and a span that fails to start
+    degrades to None rather than propagating: tracing is observability, never a
+    reason to fail the completion it was only meant to describe.
+    """
+    span = None
+    started = False
+    try:
+        span = trace.subspan(name)
+        span.begin(_now_ms())
+        started = True
+    except Exception:
+        logger.debug("Could not start trace span '%s'", name, exc_info=True)
+
+    try:
+        yield span
+    finally:
+        # Only end a span that actually began; DSS rejects the mismatch.
+        if started:
+            try:
+                span.end(_now_ms())
+            except Exception:
+                logger.debug("Could not end trace span '%s'", name, exc_info=True)
 
 
 def _set_trace_attributes(span, attributes):
@@ -40,9 +79,10 @@ class CerebrasLLM(BaseLLM):
         self.config = {}
         self.plugin_config = {}
         self.model = None
-        self.supports_images = False
+        self.served_model = None
+        self.image_support = None
         self.reasoning_effort = None
-        self.include_reasoning_in_text = False
+        self.reasoning_visibility = None
         self.extra_body = {}
 
     def set_config(self, config, plugin_config):
@@ -61,15 +101,31 @@ class CerebrasLLM(BaseLLM):
                 "https://inference-docs.cerebras.ai/models/overview for the catalog."
             )
 
-        # /v1/models does not report capabilities, so vision support comes from the
-        # known list, with the checkbox as an override for anything newer.
-        self.supports_images = (
-            self.model in VISION_MODELS or bool(self.config.get("supports_images", False))
+        self.extra_body = coerce_extra_body(self.config.get("extra_body"))
+
+        # Extra payload fields are merged into the request last, so one naming a
+        # model redirects every request on this connection. Capabilities, the
+        # trace and the logs all follow the model that will actually serve it
+        # rather than the one typed into the form.
+        self.served_model = self.extra_body.get("model") or self.model
+        if self.served_model != self.model:
+            logger.warning(
+                "Extra payload fields redirect this connection from model %s to %s.",
+                self.model, self.served_model,
+            )
+
+        # /v1/models does not report capabilities, so they come from the catalog
+        # in models.py, with the two connection checkboxes as overrides for
+        # endpoints it cannot name.
+        self.image_support = image_support(
+            self.served_model,
+            force_images=bool(self.config.get("supports_images", False)),
+            force_tool_images=bool(self.config.get("supports_tool_images", False)),
         )
 
         self.reasoning_effort = self.config.get("reasoning_effort") or None
-        self.include_reasoning_in_text = bool(self.config.get("include_reasoning_in_text", False))
-        self.extra_body = self.config.get("extra_body") or {}
+        # Opt-in, and resolved once here like every other connection setting.
+        self.reasoning_visibility = reasoning_visibility_from_config(self.config)
 
         self.client = CerebrasClient(
             api_key=api_key,
@@ -78,15 +134,18 @@ class CerebrasLLM(BaseLLM):
             max_retries=self.config.get("max_retries", 3),
         )
 
-        logger.info("Cerebras connection configured for model %s at %s", self.model, base_url)
+        logger.info(
+            "Cerebras connection configured for model %s at %s (reasoning visibility %s)",
+            self.served_model, base_url, self.reasoning_visibility,
+        )
 
     def _build_payload(self, query, settings):
         return build_payload(
-            model=self.model,
+            model=self.served_model,
             query=query,
             settings=settings,
-            supports_images=self.supports_images,
-            supports_tool_images=self.config.get("supports_tool_images", False),
+            supports_images=self.image_support.user_messages,
+            supports_tool_images=self.image_support.tool_results,
             reasoning_effort=self.reasoning_effort,
             extra_body=self.extra_body,
         )
@@ -94,9 +153,9 @@ class CerebrasLLM(BaseLLM):
     def process(self, query, settings, trace):
         payload = self._build_payload(query, settings)
 
-        with trace.subspan("Cerebras chat completion") as span:
+        with _traced(trace, "Cerebras chat completion") as span:
             _set_trace_attributes(span, {
-                "model": self.model,
+                "model": self.served_model,
                 "messageCount": len(payload.get("messages", [])),
                 "stream": False,
             })
@@ -104,7 +163,7 @@ class CerebrasLLM(BaseLLM):
             response_data = self.client.chat_completion(payload)
             result = parse_completion(
                 response_data,
-                include_reasoning_in_text=self.include_reasoning_in_text,
+                reasoning_visibility=self.reasoning_visibility,
             )
 
             # `_reasoning` is not part of the DSS response contract: surface it on the
@@ -123,21 +182,19 @@ class CerebrasLLM(BaseLLM):
     def process_stream(self, query, settings, trace):
         payload = self._build_payload(query, settings)
 
-        span = trace.subspan("Cerebras chat completion (streaming)")
-        span.begin(int(time.time() * 1000))
-        try:
+        footer = None
+        with _traced(trace, "Cerebras chat completion (streaming)") as span:
             _set_trace_attributes(span, {
-                "model": self.model,
+                "model": self.served_model,
                 "messageCount": len(payload.get("messages", [])),
                 "stream": True,
             })
 
             response = self.client.stream_chat_completion(payload)
             try:
-                footer = None
                 for chunk in stream_to_dataiku_chunks(
                     response.iter_lines(),
-                    include_reasoning_in_text=self.include_reasoning_in_text,
+                    reasoning_visibility=self.reasoning_visibility,
                 ):
                     if "footer" in chunk:
                         _set_trace_attributes(span, chunk["footer"])
@@ -146,9 +203,8 @@ class CerebrasLLM(BaseLLM):
                     yield chunk
             finally:
                 response.close()
-        finally:
-            span.end(int(time.time() * 1000))
 
-        # DSS serializes the trace as soon as it receives the footer.
+        # Held back until the span has closed above: DSS serializes the trace as
+        # soon as it receives the footer.
         if footer is not None:
             yield footer

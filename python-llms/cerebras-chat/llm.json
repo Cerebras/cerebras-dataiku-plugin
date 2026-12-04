@@ -64,7 +64,8 @@
       "label": "Enable images in tool results for custom endpoint IDs",
       "type": "BOOLEAN",
       "defaultValue": false,
-      "description": "Enable this for an organization-specific Dedicated endpoint ID that accepts images in tool messages. Documented tool-image models are detected automatically. Qwen 3.8 27B accepts images only in user messages."
+      "description": "Enable this for an organization-specific Dedicated endpoint ID that accepts images in tool messages. Documented tool-image models are detected automatically. Qwen 3.8 27B accepts images only in user messages, and ticking this does not change that.",
+      "mandatory": false
     },
     {
       "name": "reasoning_effort",
@@ -81,11 +82,17 @@
       "defaultValue": ""
     },
     {
-      "name": "include_reasoning_in_text",
-      "label": "Include reasoning in the answer",
-      "type": "BOOLEAN",
-      "defaultValue": false,
-      "description": "When the model provides reasoning, DSS receives it as a separate artifact. Enable this option to also include it at the start of the answer text inside <thinking> tags."
+      "name": "reasoning_visibility",
+      "label": "Reasoning visibility",
+      "type": "SELECT",
+      "description": "What the plugin does with the reasoning a model returns. Reasoning often restates the system prompt and quotes retrieved documents verbatim, so it is withheld from callers unless you choose otherwise. 'Trace only' records it on the query trace for blocking completions; streaming completions have no trace hook for it, so it is discarded.",
+      "selectChoices": [
+        { "value": "TRACE_ONLY", "label": "Trace only - never returned to callers" },
+        { "value": "ARTIFACT", "label": "Return as a separate REASONING artifact" },
+        { "value": "ARTIFACT_AND_TEXT", "label": "Artifact, and prefixed to the answer in <thinking> tags" }
+      ],
+      "defaultValue": "TRACE_ONLY",
+      "mandatory": true
     },
     {
       "name": "request_timeout",
